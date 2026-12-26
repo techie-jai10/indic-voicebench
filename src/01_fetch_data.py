@@ -8,12 +8,14 @@ from pathlib import Path
 
 from datasets import load_dataset
 from dotenv import load_dotenv
+import librosa
 import numpy as np
 import pandas as pd
 import soundfile as sf
 
 
 TAG_PATTERN = re.compile(r"<[^>]+>")
+BRACKET_TAG_PATTERN = re.compile(r"\[[^\]]+\]")
 
 
 def parse_verification_report(raw_val) -> dict:
@@ -40,17 +42,17 @@ def clean_text(text: str | None) -> str:
 
 
 def extract_audio_bytes(sample: dict) -> tuple[bytes | None, str | None]:
-    for key, val in sample.items():
+    for _, val in sample.items():
         if isinstance(val, dict) and val.get("bytes"):
             return val["bytes"], val.get("path")
     return None, None
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Fetch a balanced IndicVoices subset via streaming.")
-    parser.add_argument("--langs", nargs="+", default=["hindi"], help="Configs to stream (e.g. hindi tamil)")
+    parser = argparse.ArgumentParser(description="Fetch an IndicVoices subset via streaming.")
+    parser.add_argument("--langs", nargs="+", default=["hindi", "telugu"], help="Configs to stream (e.g. hindi telugu)")
     parser.add_argument("--split", default="valid", help="Dataset split")
-    parser.add_argument("--n-per-lang", type=int, default=50, help="Clips to save per language")
+    parser.add_argument("--n-per-lang", type=int, default=40, help="Clips to save per language")
     parser.add_argument("--out-dir", default="data", help="Output directory")
     args = parser.parse_args()
 
@@ -74,6 +76,7 @@ def main() -> None:
         ).decode(False)
 
         saved = 0
+        skipped_empty = 0
         for idx, sample in enumerate(ds):
             if saved >= args.n_per_lang:
                 break
@@ -82,13 +85,19 @@ def main() -> None:
             if not audio_bytes:
                 continue
 
+            raw_norm = sample.get("unsanitized_normalized") or sample.get("text") or ""
+            raw_verb = sample.get("unsanitized_verbatim") or raw_norm
+            norm_clean = clean_text(raw_norm)
+            if not norm_clean:
+                skipped_empty += 1
+                continue
+
             audio, sr = sf.read(io.BytesIO(audio_bytes), dtype="float32")
             if audio.ndim > 1:
                 audio = np.mean(audio, axis=1)
 
             orig_sr = int(sr)
             if orig_sr != 16000:
-                import librosa
                 audio = librosa.resample(audio, orig_sr=orig_sr, target_sr=16000)
                 sr = 16000
 
@@ -98,12 +107,14 @@ def main() -> None:
             sf.write(wav_path, audio, sr, subtype="PCM_16")
 
             report = parse_verification_report(sample.get("verification_report"))
-            raw_norm = sample.get("unsanitized_normalized") or sample.get("text") or ""
-            raw_verb = sample.get("unsanitized_verbatim") or raw_norm
+            noise_persistent = bool(report.get("noise_persistent", False))
+            noise_intermittent = bool(report.get("noise_intermittent", False))
+            condition = "noisy" if (noise_persistent or noise_intermittent) else "clean"
 
             rows.append(
                 {
                     "utt_id": utt_id,
+                    "base_utt_id": utt_id,
                     "source_idx": idx,
                     "language": lang,
                     "split": args.split,
@@ -111,26 +122,40 @@ def main() -> None:
                     "orig_sr": orig_sr,
                     "duration_sec": round(duration_sec, 3),
                     "has_inline_tags": bool(TAG_PATTERN.search(str(raw_norm))),
+                    "has_bracket_tags": bool(BRACKET_TAG_PATTERN.search(str(raw_norm))),
                     "text_norm_raw": raw_norm,
                     "text_verbatim_raw": raw_verb,
-                    "text_norm_clean": clean_text(raw_norm),
+                    "text_norm_clean": norm_clean,
                     "text_verbatim_clean": clean_text(raw_verb),
                     "decision": report.get("decision", ""),
-                    "noise_persistent": bool(report.get("noise_persistent", False)),
-                    "noise_intermittent": bool(report.get("noise_intermittent", False)),
+                    "noise_persistent": noise_persistent,
+                    "noise_intermittent": noise_intermittent,
+                    "condition": condition,
                     "factual_inaccuracy": bool(report.get("factual_inaccuracy", False)),
-                    "wav_path": str(wav_path.relative_to(out_dir.parent)),
+                    "wav_path": str(wav_path),
                     "src_path": src_path or "",
                 }
             )
             saved += 1
 
-        print(f"[{lang}] Saved {saved} clips to {wav_dir}")
+        print(f"[{lang}] Saved {saved} clips (skipped empty ref: {skipped_empty}) -> {wav_dir}", flush=True)
 
     meta_path = out_dir / "metadata.csv"
     df = pd.DataFrame(rows)
     df.to_csv(meta_path, index=False, encoding="utf-8")
-    print(f"Wrote {len(df)} rows -> {meta_path}")
+    print(f"\nWrote {len(df)} rows -> {meta_path}")
+
+    if not df.empty:
+        summary = df.groupby("language").agg(
+            n=("utt_id", "count"),
+            unique_speakers=("speaker_id", "nunique"),
+            noise_persistent=("noise_persistent", "sum"),
+            noise_intermittent=("noise_intermittent", "sum"),
+            has_inline_tags=("has_inline_tags", "sum"),
+            has_bracket_tags=("has_bracket_tags", "sum"),
+        )
+        print("\nSlice summary:")
+        print(summary.to_string())
 
 
 if __name__ == "__main__":
